@@ -7,11 +7,10 @@
  *  - Static mode (config.static, built by tools/build-site.js for GitHub Pages):
  *    encrypted files; the administrator gives out logins and rights with tools/admin.js.
  *    Requests go out as an email from the user.
- *  - Local test mode: fake accounts in localStorage, data from ./data/.
+ *  The Supabase mode is not in use yet: its catalogue part still has to be adapted to front() / unit() / picture().
  */
 (function () {
   const C = window.VIEWER_CONFIG || {};
-  const LOCAL = !C.supabaseUrl && !C.static;
   const listeners = new Set();
   const emit = (ev) => listeners.forEach(f => f(ev));
   const cache = new Map();
@@ -22,32 +21,31 @@
     const enc = new TextEncoder(), dec = new TextDecoder();
     const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
     const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
-    let S = null;   // { profile, products, keys: Map(product id -> { aes, hmac }) }
+    let S = null;   // { profile, grant }
     const urls = new Map();
     const userList = () => fetch('users.json', { cache: 'no-store' }).then(r => { if (!r.ok) throw new Error('Could not reach the site. Please try again.'); return r.json(); });
     const unseal = async (key, x) => JSON.parse(dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(x.i) }, key, b64(x.c))));
 
-    // the user key opens the grant: rights and the keys of the products this user may see
+    // the user key opens the grant: rights and the keys of the units this user may see
     async function open(id, uk, entry) {
       const key = await crypto.subtle.importKey('raw', b64(uk), 'AES-GCM', false, ['decrypt']);
-      const g = await unseal(key, entry.g), keys = new Map();
-      for (const p of g.products) {
-        const raw = b64(p.k); delete p.k;
-        keys.set(p.id, { aes: await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']), hmac: await crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']) });
-      }
-      S = { keys, products: g.products, profile: { id, email: g.email, name: g.name, company: g.company, rights: g.rights, status: 'approved', is_admin: false } };
+      const g = await unseal(key, entry.g);
+      cache.clear();
+      S = { grant: g, profile: { id, email: g.email, name: g.name, company: g.company, rights: g.rights, status: 'approved', is_admin: false } };
       sessionStorage.setItem(K_SES, JSON.stringify({ id, uk }));
       emit({ type: 'session', profile: S.profile });
     }
-    async function fileBytes(path) {
-      const k = S?.keys.get(path.match(/^(?:p|photos|pages)\/(\w+)/)?.[1]);
-      if (!k) throw new Error('This content is not available to your account.');
-      const name = hex(await crypto.subtle.sign('HMAC', k.hmac, enc.encode(path))).slice(0, 32);
-      const r = await fetch(`d/${name}.bin`);
+    // ref = { f: file, k: its key }
+    async function bytes(ref, fresh) {
+      const r = await fetch(`d/${ref.f}.bin`, fresh ? { cache: 'no-cache' } : {});
       if (!r.ok) throw new Error('Could not load this content. Please try again.');
-      const buf = new Uint8Array(await r.arrayBuffer());
-      return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.subarray(0, 12) }, k.aes, buf.subarray(12)));
+      const buf = new Uint8Array(await r.arrayBuffer()), k = await crypto.subtle.importKey('raw', b64(ref.k), 'AES-GCM', false, ['decrypt']);
+      return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.subarray(0, 12) }, k, buf.subarray(12)));
     }
+    const json = ref => {
+      if (!cache.has(ref.f)) cache.set(ref.f, bytes(ref, true).then(b => JSON.parse(dec.decode(b))).catch(e => { cache.delete(ref.f); throw e; }));
+      return cache.get(ref.f);
+    };
 
     return {
       mode: 'static',
@@ -67,62 +65,17 @@
         let inner; try { inner = await unseal(kek, u); } catch { throw wrong; }
         await open(id, inner.uk, u);
       },
-      async signOut() { S = null; sessionStorage.removeItem(K_SES); urls.forEach(u => URL.revokeObjectURL(u)); urls.clear(); cache.clear(); emit({ type: 'session', profile: null }); },
+      async signOut() { S = null; sessionStorage.removeItem(K_SES); urls.forEach(p => p.then(u => URL.revokeObjectURL(u), () => {})); urls.clear(); cache.clear(); emit({ type: 'session', profile: null }); },
       async refreshProfile() { return S?.profile || null; },
-      async json(path) {
-        if (path === 'products.json') return { products: S.products };
-        if (!cache.has(path)) cache.set(path, fileBytes(path).then(b => JSON.parse(dec.decode(b))).catch(e => { cache.delete(path); throw e; }));
-        return cache.get(path);
+      front: () => json(S.grant.front),                       // the portal's front page: { look, cards }
+      isOpen: id => S.grant.cards.includes(id) || !!S.grant.units[id],   // a card or a version this user may open
+      async unit(id) { const r = S.grant.units[id]; if (!r) throw new Error('This content is not available to your account.'); return json(r); },
+      json,
+      async picture(ref) {
+        if (!ref) return '';
+        if (!urls.has(ref.f)) urls.set(ref.f, bytes(ref).then(b => URL.createObjectURL(new Blob([b], { type: 'image/' + ref.t }))).catch(e => { urls.delete(ref.f); throw e; }));
+        return urls.get(ref.f);
       },
-      async imageUrls(paths) {
-        await Promise.all(paths.filter(p => !urls.has(p)).map(async p => urls.set(p, URL.createObjectURL(new Blob([await fileBytes(p)], { type: p.endsWith('.png') ? 'image/png' : 'image/jpeg' })))));
-        return Object.fromEntries(paths.map(p => [p, urls.get(p)]));
-      },
-    };
-  }
-
-  /* ---------------- Local test mode ---------------- */
-  function localBackend() {
-    const K_USERS = 'viewer.local.users', K_SES = 'viewer.local.session', K_REQ = 'viewer.local.requests';
-    const read = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
-    const write = (k, v) => localStorage.setItem(k, JSON.stringify(v));
-    const users = () => {
-      const u = read(K_USERS, null);
-      if (u) return u;
-      const seed = [{ id: 'admin', email: 'admin@test.local', password: 'test', name: 'Test administrator', company: '', status: 'approved', is_admin: true, created_at: new Date().toISOString() }];
-      write(K_USERS, seed); return seed;
-    };
-    const current = () => { const id = read(K_SES, null); return users().find(u => u.id === id) || null; };
-    const profileOf = u => u && ({ id: u.id, email: u.email, name: u.name, company: u.company, phone: u.phone, status: u.status, is_admin: !!u.is_admin, created_at: u.created_at });
-    return {
-      mode: 'local',
-      async init() { emit({ type: 'session', profile: profileOf(current()) }); },
-      async signIn(email, password) {
-        const u = users().find(x => x.email.toLowerCase() === email.trim().toLowerCase());
-        if (!u || u.password !== password) throw new Error('Wrong email or password.');
-        write(K_SES, u.id); emit({ type: 'session', profile: profileOf(u) });
-      },
-      async signUp({ email, password, name, company, phone }) {
-        const all = users();
-        if (all.some(x => x.email.toLowerCase() === email.toLowerCase())) throw new Error('There is already an account with this email.');
-        all.push({ id: 'u' + Date.now(), email: email.trim(), password, name, company, phone, status: 'pending', is_admin: false, created_at: new Date().toISOString() });
-        write(K_USERS, all);
-        return { needsConfirmation: false };
-      },
-      async resetPassword() { return true; },
-      async setNewPassword() { return true; },
-      async signOut() { localStorage.removeItem(K_SES); emit({ type: 'session', profile: null }); },
-      async refreshProfile() { return profileOf(current()); },
-      async json(path) { if (!cache.has(path)) cache.set(path, fetch('data/' + path).then(r => { if (!r.ok) throw new Error('Could not load ' + path); return r.json(); })); return cache.get(path); },
-      async imageUrls(paths) { return Object.fromEntries(paths.map(p => [p, 'data/' + p])); },
-      async sendRequest(req) {
-        const me = current(), all = read(K_REQ, []);
-        const r = { id: all.length + 1, user_email: me?.email, ...req, created_at: new Date().toISOString() };
-        all.push(r); write(K_REQ, all); return r;
-      },
-      async listProfiles() { return users().map(profileOf).sort((a, b) => b.created_at.localeCompare(a.created_at)); },
-      async setStatus(id, status) { const all = users(); const u = all.find(x => x.id === id); if (u) u.status = status; write(K_USERS, all); },
-      async listRequests() { return read(K_REQ, []).slice().reverse(); },
     };
   }
 
@@ -205,7 +158,7 @@
     return m;
   }
 
-  const api = C.static ? staticBackend() : LOCAL ? localBackend() : supabaseBackend();
+  const api = C.supabaseUrl ? supabaseBackend() : staticBackend();
   api.caps ||= { accounts: true, admin: true, serverRequests: true };
   api.on = (f) => listeners.add(f);
   window.Backend = api;

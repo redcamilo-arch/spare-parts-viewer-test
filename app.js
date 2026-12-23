@@ -5,7 +5,7 @@
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const app = $('#app');
 
-  const S = { profile: undefined, authView: 'signin', authMsg: '', products: null, product: null, asm: null, sheet: 0, sel: null, open: new Set(), basket: [], recovery: false, tab: 'draw' };
+  const S = { profile: undefined, authView: 'signin', authMsg: '', front: null, product: null, asm: null, sheet: 0, sel: null, open: new Set(), basket: [], recovery: false, tab: 'draw' };
   const can = r => S.profile?.rights?.[r] ?? true;   // rights set by the administrator; without a list everything is allowed
   const MAIL = CFG.contactEmail || '';
   const touch = matchMedia('(pointer: coarse)').matches;
@@ -13,7 +13,6 @@
   const mailto = (subject, body) => `mailto:${encodeURIComponent(MAIL)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
 
   document.title = CFG.title || document.title; $('#brandName').textContent = CFG.title || 'Spare Parts Viewer';
-  if (B.mode === 'local') $('#modeBadge').hidden = false;
 
   function toast(t) { const el = $('#toast'); el.textContent = t; el.hidden = false; clearTimeout(toast._t); toast._t = setTimeout(() => el.hidden = true, 2400); }
 
@@ -24,7 +23,7 @@
     if (ev.type === 'session') {
       const changed = (S.profile?.id) !== (ev.profile?.id);
       S.profile = ev.profile;
-      if (changed) { loadBasket(); S.products = null; S.product = null; }
+      if (changed) { loadBasket(); S.front = null; S.product = null; }
       render();
     }
   });
@@ -56,6 +55,7 @@
     try {
       if (parts[0] === 'admin' && S.profile.is_admin) return await adminView(parts[1] || 'users');
       if (parts[0] === 'p' && parts[1]) return await productView(parts[1], parts[2]);
+      if (parts[0] === 'c' && parts[1]) return await cardView(parts[1]);
       return await homeView();
     } catch (e) { app.innerHTML = `<div class="page"><div class="err">${esc(e.message)}</div><p><a class="btn" href="#/">Back to products</a></p></div>`; }
   }
@@ -63,7 +63,6 @@
   /* ================= sign in / create account ================= */
   function authScreen() {
     const v = S.authView, msg = S.authMsg ? `<div class="${S.authOk ? 'ok' : 'err'}">${esc(S.authMsg)}</div>` : '';
-    const local = B.mode === 'local' ? `<p class="small muted">Local test mode (only on this PC): sign in with <b>admin@test.local</b> / <b>test</b>, or create an account to see the approval flow.</p>` : '';
     const noAcc = !B.caps.accounts;
     let body;
     if (v === 'signup') body = `
@@ -92,7 +91,7 @@
       <p class="lead">${esc(S.authMsg)}</p>
       <div class="links"><a data-v="signin">Back to sign in</a></div>`;
     else body = `
-      <h1>Sign in</h1><p class="lead">Spare parts drawings and basket.</p>${msg}${local}
+      <h1>Sign in</h1><p class="lead">Spare parts drawings and basket.</p>${msg}
       <form id="f" autocomplete="on">
         <label>Email<input name="email" type="email" required autocomplete="username"></label>
         <label>Password<input name="password" type="password" required autocomplete="current-password"></label>
@@ -136,38 +135,77 @@
     const a = $('#again'); if (a) a.onclick = async () => { S.profile = await B.refreshProfile(); render(); };
   }
 
-  /* ================= products ================= */
-  async function loadProducts() { if (!S.products) S.products = (await B.json('products.json')).products; return S.products; }
+  /* ================= front page: the same as in the portal, with this user's padlocks ================= */
+  const FD = window.ForsideDesign, padlock = D => D.locked.note || D.locked.label || 'Locked';
+  async function loadFront() { if (!S.front) S.front = await B.front(); return S.front; }
+  const attrs = look => { const D = FD.get(look); return `class="forside${D.shadow ? '' : ' noshadow'}${D.upper ? ' tupper' : ''}${D.line ? ' tline' : ''}" style="${esc(FD.vars(look))}"`; };
+  // pictures arrive after the page is shown
+  const fillPics = (root, refs) => $$('img[data-pic]', root).forEach(im => B.picture(refs.get(im.dataset.pic)).then(u => { im.src = u; }).catch(() => im.remove()));
 
+  function cardHtml(c, look, side) {
+    const D = FD.get(look), E = FD.card(D, c.id, side), shut = !B.isOpen(c.id), tag = shut ? 'div' : 'a', top = E.titleTop && !E.side;
+    const href = c.roots.length === 1 ? '#/p/' + encodeURIComponent(c.roots[0].unit) : '#/c/' + encodeURIComponent(c.id);
+    return `<${tag} class="pcard${shut ? ' plocked' : ''}${E.side ? ' pside' : ''}${top ? ' ctop' : ''}${E.upper ? ' cupper' : ''}${E.line ? ' cline' : ''}" style="${esc(FD.cardVars(E))}" ${shut ? `title="${esc(padlock(D))}"` : `href="${esc(href)}" title="Open ${esc(c.name)}"`}>
+      ${top ? `<div class="phead"><b>${esc(c.name)}</b></div>` : ''}<div class="pphoto">${c.photo ? `<img data-pic="${esc(c.photo.f)}" alt="">` : '<span class="pnone">⚙</span>'}${shut && D.locked.icon ? '<span class="plock">🔒</span>' : ''}</div>
+      <div class="pbody">${c.series ? `<div class="pseries">${esc(c.series)}</div>` : ''}${top ? '' : `<b>${esc(c.name)}</b>`}${shut && D.locked.label ? ` <span class="lockb">${esc(D.locked.label)}</span>` : ''}
+        ${c.description && E.showText ? `<p>${esc(c.description)}</p>` : ''}${shut && D.locked.note ? `<div class="pnote">${esc(D.locked.note)}</div>` : ''}</div></${tag}>`;
+  }
   async function homeView() {
-    const list = await loadProducts();
-    const photos = await B.imageUrls(list.filter(p => p.photo).map(p => p.photo));
-    const series = [...new Set(list.map(p => p.series))];
-    app.innerHTML = `<div class="page"><h1>Products</h1><p class="muted">Choose a machine to see its drawings and parts.</p>
-      ${series.map(s => `<div class="series">${esc(s || 'Other')}</div><div class="grid">${list.filter(p => p.series === s).map(p => `
-        <a class="card prod" href="#/p/${encodeURIComponent(p.id)}">
-          <div class="ph" ${p.photo && photos[p.photo] ? `style="background-image:url('${esc(photos[p.photo])}')"` : ''}>${p.photo ? '' : '⚙'}</div>
-          <div class="tx"><b>${esc(p.name)}</b><span class="small muted">${esc(p.description)}${p.description ? ' · ' : ''}${p.assemblies} drawings</span></div>
-        </a>`).join('')}</div>`).join('')}</div>`;
+    const { look, cards } = await loadFront(), D = FD.get(look), fix = D.cardH ? ' ffix' : '';
+    const grid = list => `<div class="pgrid${fix}">${list.map(c => cardHtml(c, look, false)).join('')}</div>`;
+    let html;
+    if (D.layout !== 'free') html = grid(cards);
+    else {
+      const A = FD.arrange(cards, look);
+      html = `<div class="ffree" style="--rows:${A.rows.join(' ')}">${A.items.map(({ m, mod, box: [c, r, w, h] }) => `<div class="fslot${mod ? ' fmod f' + mod.type : ''}${h > 1 ? ' ftall' : ''}${D.cardH || Array.from({ length: h }, (_, i) => r + i).some(x => D.rowH[x]) ? ' ffix' : ''}" style="--a:${r + 1}/${c + 1}/span ${h}/span ${w}">${m ? cardHtml(m, look, D.colCard[c] === 'side') : mod.type === 'title' ? `<h3 class="fcolh"><span>${esc(mod.text) || '&nbsp;'}</span></h3>` : ''}</div>`).join('')}</div>
+        ${A.rest.length ? `<div class="frest">${D.rest ? `<h3 class="fcolh"><span>${esc(D.rest)}</span></h3>` : ''}${grid(A.rest)}</div>` : ''}`;
+    }
+    app.innerHTML = `<div class="page"><div ${attrs(look)}>${cards.length ? html : '<p class="muted">No products yet.</p>'}</div></div>`;
+    fillPics(app, new Map(cards.filter(c => c.photo).map(c => [c.photo.f, c.photo])));
+  }
+
+  /* a combined product: choose the version. A product without drawings: its photo and text */
+  async function cardView(id) {
+    const { look, cards } = await loadFront(), c = cards.find(x => x.id === id), D = FD.get(look), here = location.hash;
+    if (!c) return void (location.hash = '#/');
+    if (!B.isOpen(id)) return void (app.innerHTML = `<div class="page"><div class="card plockpage"><h2>🔒 ${esc(c.name)}</h2><p class="muted">${esc(padlock(D))}</p><a class="btn" href="#/">‹ All products</a></div></div>`);
+    const refs = new Map(), head = sub => `<div class="fhead"><a class="btn sm" href="#/">‹ All products</a><h1>${esc(c.name)}</h1><span class="muted">${sub}</span></div>`;
+    if (!c.roots.length) {
+      if (c.photo) refs.set(c.photo.f, c.photo);
+      app.innerHTML = `<div class="page">${head('')}<div class="card prodone">${c.photo ? `<img data-pic="${esc(c.photo.f)}" alt="">` : ''}<div>${c.description ? `<p>${esc(c.description)}</p>` : ''}<p class="muted">There are no interactive drawings of this product yet.</p></div></div></div>`;
+      return fillPics(app, refs);
+    }
+    const units = await Promise.all(c.roots.map(r => B.isOpen(r.unit) ? B.unit(r.unit) : null)); if (location.hash !== here) return;
+    app.innerHTML = `<div class="page">${head('Choose your version')}<div class="pkver">${c.roots.map((r, n) => {
+      const u = units[n], name = esc(r.label || r.title), sub = `<small>${esc(r.number)} · ${esc(r.title)}</small>`, grp = r.group ? ` <span class="lockb">${esc(r.group)}</span>` : '';
+      if (!u) return `<section class="pkv shut" title="${esc(padlock(D))}"><div class="pkvtop"><div class="pkvimg">🔒</div><div><b>${name}</b>${grp}${sub}<small>${esc(padlock(D))}</small></div></div></section>`;
+      const a = u.assemblies.find(x => x.id === u.main), pic = a.sheets[0]?.pic, L = x => `#/p/${encodeURIComponent(r.unit)}/${encodeURIComponent(x)}`; if (pic) refs.set(pic.f, pic);
+      const subs = [...new Map(a.items.filter(i => i.sub).map(i => [i.sub, i])).values()];
+      return `<section class="pkv"><a class="pkvtop" href="${L(u.main)}"><div class="pkvimg">${pic ? `<img data-pic="${esc(pic.f)}" ${a.sheets[0].rotate === 90 ? 'class="r90"' : ''} alt="">` : '⚙'}</div><div><b>${name}</b>${grp}${sub}</div><span class="pkvgo">›</span></a>
+        <div class="pkvidx"><h4>Contents</h4>${subs.map(i => `<a href="${L(i.sub)}"><span>${esc(i.desc)}</span><span class="muted">${esc(i.partNo)}</span></a>`).join('') || '<p class="muted small">No sub-assemblies</p>'}</div></section>`; }).join('')}</div></div>`;
+    fillPics(app, refs);
   }
 
   /* ================= product: tree + drawing + parts list ================= */
   async function loadProduct(id) {
     if (S.product?.id === id) return S.product;
-    const p = await B.json(`p/${id}.json`);
-    p.byNo = new Map(p.assemblies.map(a => [a.number, a]));
+    const p = { ...await B.unit(id) }, c = (await loadFront()).cards.find(x => x.id === p.card), v = c?.roots.find(r => r.unit === id);
+    p.cardName = c?.name || ''; p.versions = c?.roots.length || 1; p.label = p.versions > 1 ? v?.label || v?.title || '' : '';
+    p.name = p.label ? `${p.cardName} ${p.label}` : p.cardName;
+    p.photos = p.thumbs ? await B.json(p.thumbs).catch(() => ({})) : {};   // pictures of parts, by part number
+    p.byNo = new Map(p.assemblies.map(a => [a.id, a]));
     // structure: parent of each assembly, walking from the main view
     p.parent = new Map(); p.children = new Map();
     const walk = (n, seen) => {
       const a = p.byNo.get(n); if (!a) return [];
-      const kids = [...new Set(a.items.filter(i => i.sub && p.byNo.has(i.partNo) && !seen.has(i.partNo)).map(i => i.partNo))];
+      const kids = [...new Set(a.items.filter(i => i.sub && p.byNo.has(i.sub) && !seen.has(i.sub)).map(i => i.sub))];
       p.children.set(n, kids);
       for (const k of kids) { if (!p.parent.has(k)) p.parent.set(k, n); }
       for (const k of kids) if (!p.children.has(k)) walk(k, new Set([...seen, k]));
       return kids;
     };
     walk(p.main, new Set([p.main]));
-    p.others = p.assemblies.filter(a => a.number !== p.main && !p.parent.has(a.number)).map(a => a.number);
+    p.others = p.assemblies.filter(a => a.id !== p.main && !p.parent.has(a.id)).map(a => a.id);
     S.product = p; S.open = new Set([p.main]); S.asm = null;
     return p;
   }
@@ -180,7 +218,7 @@
     S.pendingSel = null;
     pathTo(p, n).forEach(x => S.open.add(x));
     const a = p.byNo.get(n);
-    const prodName = (S.products || []).find(x => x.id === p.id)?.name || p.name;
+    const prodName = p.name;
 
     app.innerHTML = `<div class="pv" data-tab="${S.tab}">
       <nav class="mtabs"><button data-tab="tree">☰ Structure</button><button data-tab="draw">🖼 Drawing</button><button data-tab="parts">≡ Parts <b>${a.items.length}</b></button></nav>
@@ -192,18 +230,18 @@
         ${p.others.length ? `<div class="other">Other drawings</div><ul>${p.others.map(x => treeNode(p, x, new Set())).join('')}</ul>` : ''}
       </div></div>
       <div class="drawing">
-        <div class="crumbs"><a href="#/">Products</a><span class="sep">›</span>${pathTo(p, n).map((x, i, arr) => i === arr.length - 1
+        <div class="crumbs"><a href="#/">Products</a><span class="sep">›</span>${p.versions > 1 ? `<a href="#/c/${encodeURIComponent(p.card)}">${esc(p.cardName)}</a><span class="sep">›</span>` : ''}${pathTo(p, n).map((x, i, arr) => i === arr.length - 1
           ? `<b>${esc(p.byNo.get(x).title)}</b>` : `<a href="#/p/${encodeURIComponent(p.id)}/${x}">${esc(p.byNo.get(x).title)}</a><span class="sep">›</span>`).join('')}</div>
         ${a.sheets.length > 1 ? `<div class="sheettabs">${a.sheets.map((s, i) => `<button data-sheet="${i}" class="${i === S.sheet ? 'on' : ''}">Sheet ${i + 1}</button>`).join('')}</div>` : ''}
         <div class="svgwrap" id="draw"></div>
         <div class="pick" id="pick" hidden></div>
       </div>
       <div class="pane parts">
-        <div class="ph"><b>${esc(a.title)}</b><span class="small muted">${esc(a.number)} · ${a.items.length} lines</span></div>
+        <div class="ph"><b>${esc(a.title)}</b><span class="small muted">${esc(a.number)}${a.rev ? ' · Rev ' + esc(a.rev) : ''} · ${a.items.length} lines</span></div>
         <div class="tablewrap"><table class="bom"><thead><tr><th class="pos">Pos</th><th>Part no.</th><th>Description</th><th class="q">Qty</th><th class="act"></th></tr></thead>
         <tbody>${a.items.map((i, k) => `<tr data-pos="${i.pos}" data-k="${k}">
-          <td class="pos">${esc(i.pos)}</td><td class="pn">${esc(i.partNo)}</td>
-          <td>${esc(i.desc)}${i.sub ? ` <a class="open" href="#/p/${encodeURIComponent(p.id)}/${encodeURIComponent(i.partNo)}" title="Open the drawing of this assembly">📂 Open</a>` : ''}</td>
+          <td class="pos">${esc(i.pos)}</td><td class="pn">${esc(i.partNo)}${i.rev ? `<br><span class="small muted">Rev ${esc(i.rev)}</span>` : ''}</td>
+          <td>${p.photos[i.partNo] ? `<img class="thumb" src="${esc(p.photos[i.partNo])}" alt="">` : ''}${esc(i.desc)}${i.sub ? ` <a class="open" href="#/p/${encodeURIComponent(p.id)}/${encodeURIComponent(i.sub)}" title="Open the drawing of this assembly">📂 Open</a>` : ''}</td>
           <td class="q">${esc(i.qty)}</td>
           <td class="act"><button class="add${inBasket(i.partNo) ? ' in' : ''}" data-add="${k}" data-pn="${esc(i.partNo)}" title="Add to basket">${inBasket(i.partNo) ? '✓ In basket' : '+ Basket'}</button></td></tr>`).join('')}</tbody></table></div>
       </div></div>`;
@@ -228,7 +266,7 @@
     // parts list
     $$('table.bom tbody tr', app).forEach(tr => {
       tr.onclick = e => { if (e.target.closest('button, a')) return; select(+tr.dataset.pos, false); };
-      tr.ondblclick = () => { const i = a.items[tr.dataset.k]; if (i.sub) location.hash = `#/p/${encodeURIComponent(p.id)}/${encodeURIComponent(i.partNo)}`; };
+      tr.ondblclick = () => { const i = a.items[tr.dataset.k]; if (i.sub) location.hash = `#/p/${encodeURIComponent(p.id)}/${encodeURIComponent(i.sub)}`; };
     });
     $$('[data-add]', app).forEach(b => b.onclick = () => {
       const i = a.items[b.dataset.add];
@@ -239,11 +277,11 @@
     const sheet = a.sheets[S.sheet];
     if (!sheet) { $('#draw').innerHTML = '<div class="nodraw">No drawing for this assembly.</div>'; }
     else {
-      const urls = await B.imageUrls([sheet.image]);
-      if (S.asm !== n) return;                           // user moved on meanwhile
-      drawSheet($('#draw'), sheet, urls[sheet.image], new Set(a.items.filter(i => i.sub).map(i => i.pos)), pos => {
+      const url = await B.picture(sheet.pic);
+      if (S.asm !== n || !$('#draw')) return;                           // user moved on meanwhile
+      drawSheet($('#draw'), sheet, url, new Set(a.items.filter(i => i.sub).map(i => i.pos)), pos => {
         const at = a.items.filter(i => i.pos === pos);
-        if (at.length && at.every(i => i.sub)) location.hash = `#/p/${encodeURIComponent(p.id)}/${encodeURIComponent(at[0].partNo)}`;
+        if (at.length && at.every(i => i.sub)) location.hash = `#/p/${encodeURIComponent(p.id)}/${encodeURIComponent(at[0].sub)}`;
         else { select(pos, !mobile()); pickCard(p, a, prodName, pos); }
       });
     }
@@ -261,10 +299,10 @@
     const at = a.items.map((i, k) => [i, k]).filter(([i]) => i.pos === pos);
     if (!at.length) { box.hidden = true; return; }
     box.innerHTML = `<div class="pk-h"><b>Pos ${esc(pos)}</b><button class="x" title="Close">×</button></div>
-      ${at.map(([i, k]) => { const used = p.assemblies.filter(x => x.number !== a.number && x.items.some(y => y.partNo === i.partNo));
-        return `<div class="pk-l"><div><b>${esc(i.partNo)}</b> <span class="muted">· ${esc(i.qty)} pcs in this drawing</span><br>${esc(i.desc)}
-        ${used.length ? `<br><span class="small muted">Also in: ${used.slice(0, 3).map(x => `<a href="#/p/${encodeURIComponent(p.id)}/${encodeURIComponent(x.number)}">${esc(x.title)}</a>`).join(', ')}${used.length > 3 ? ` +${used.length - 3}` : ''}</span>` : ''}</div>
-        ${i.sub ? `<a class="btn sm" href="#/p/${encodeURIComponent(p.id)}/${encodeURIComponent(i.partNo)}">📂 Open</a>` : ''}
+      ${at.map(([i, k]) => { const used = p.assemblies.filter(x => x.id !== a.id && x.items.some(y => y.partNo === i.partNo));
+        return `<div class="pk-l">${p.photos[i.partNo] ? `<img class="pk-img" src="${esc(p.photos[i.partNo])}" alt="">` : ''}<div><b>${esc(i.partNo)}</b> <span class="muted">· ${esc(i.qty)} pcs in this drawing</span><br>${esc(i.desc)}
+        ${used.length ? `<br><span class="small muted">Also in: ${used.slice(0, 3).map(x => `<a href="#/p/${encodeURIComponent(p.id)}/${encodeURIComponent(x.id)}">${esc(x.title)}</a>`).join(', ')}${used.length > 3 ? ` +${used.length - 3}` : ''}</span>` : ''}</div>
+        ${i.sub ? `<a class="btn sm" href="#/p/${encodeURIComponent(p.id)}/${encodeURIComponent(i.sub)}">📂 Open</a>` : ''}
         <button class="add${inBasket(i.partNo) ? ' in' : ''}" data-padd="${k}" data-pn="${esc(i.partNo)}">${inBasket(i.partNo) ? '✓ In basket' : '+ Basket'}</button></div>`; }).join('')}
       <button class="pk-list" type="button">Show in parts list ›</button>`;
     box.hidden = false;
@@ -281,7 +319,7 @@
     const a = p.byNo.get(n); if (!a || seen.has(n)) return '';
     const kids = (p.children.get(n) || []).filter(k => p.parent.get(k) === n);
     const s2 = new Set([...seen, n]);
-    return `<li data-n="${esc(n)}" class="${kids.length && !S.open.has(n) ? 'closed' : ''}"><span class="${n === S.asm ? 'cur' : ''}" title="${esc(a.number)}">
+    return `<li data-n="${esc(n)}" class="${kids.length && !S.open.has(n) ? 'closed' : ''}"><span class="${n === S.asm ? 'cur' : ''}" title="${esc(a.number)}${a.rev ? ' rev ' + esc(a.rev) : ''}">
       <span class="tw">${kids.length ? (S.open.has(n) ? '▾' : '▸') : '·'}</span><span>${esc(a.title)}</span></span>
       ${kids.length ? `<ul>${kids.map(k => treeNode(p, k, s2)).join('')}</ul>` : ''}</li>`;
   }
@@ -301,9 +339,9 @@
     $$('[data-h]', host).forEach(d => d.onclick = () => {
       const h = hits[d.dataset.h];
       S.tab = mobile() && h.i ? 'parts' : 'draw';
-      if (h.a.number === S.asm && h.i) { setTab(S.tab); return select(h.i.pos, true); }
+      if (h.a.id === S.asm && h.i) { setTab(S.tab); return select(h.i.pos, true); }
       S.pendingSel = h.i ? h.i.pos : null;
-      location.hash = `#/p/${encodeURIComponent(p.id)}/${encodeURIComponent(h.a.number)}`;
+      location.hash = `#/p/${encodeURIComponent(p.id)}/${encodeURIComponent(h.a.id)}`;
     });
   }
 
