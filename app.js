@@ -23,7 +23,7 @@
     if (ev.type === 'session') {
       const changed = (S.profile?.id) !== (ev.profile?.id);
       S.profile = ev.profile;
-      if (changed) { loadBasket(); S.front = null; S.product = null; }
+      if (changed) { loadBasket(); S.front = null; S.product = null; S.catalog = null; $('#gq').value = ''; window.PhotoSearch?.reset(); }
       render();
     }
   });
@@ -31,7 +31,9 @@
   $('#signOutBtn').onclick = () => { closeBasket(); B.signOut(); };
   $('#basketBtn').onclick = () => openBasket();
   const closeBasket = () => { $('#basket').hidden = true; const s = $('.scrim'); if (s) s.hidden = true; };
-  window.addEventListener('hashchange', () => { closeBasket(); render(); });
+  window.addEventListener('hashchange', () => { closeBasket(); window.PhotoSearch?.close(); render(); });
+  $('#gsearch').onsubmit = e => { e.preventDefault(); const q = $('#gq').value.trim(); if (q) { $('#gq').blur(); location.hash = '#/search?q=' + encodeURIComponent(q); } };
+  $('#scanbtn').onclick = () => photoSearch();
 
   function header() {
     const p = S.profile, inside = p && p.status === 'approved' && !S.recovery;
@@ -39,6 +41,8 @@
     document.body.classList.toggle('gate', !inside);
     $('#basketBtn').hidden = !inside || !can('basket');
     document.body.classList.toggle('nobasket', !can('basket'));
+    $('#gsearch').hidden = !inside;
+    $('#scanbtn').hidden = !can('photo') || !window.PhotoSearch;
     $('#adminLink').hidden = !(inside && p.is_admin && B.caps.admin);
     $('#userBox').textContent = p ? (p.name || p.email) : '';
     $('#userBox').title = p?.email || '';
@@ -56,6 +60,7 @@
       if (parts[0] === 'admin' && S.profile.is_admin) return await adminView(parts[1] || 'users');
       if (parts[0] === 'p' && parts[1]) return await productView(parts[1], parts[2]);
       if (parts[0] === 'c' && parts[1]) return await cardView(parts[1]);
+      if (parts[0] === 'search') return await searchView(new URLSearchParams(location.hash.split('?')[1] || '').get('q') || '');
       return await homeView();
     } catch (e) { app.innerHTML = `<div class="page"><div class="err">${esc(e.message)}</div><p><a class="btn" href="#/">Back to products</a></p></div>`; }
   }
@@ -186,6 +191,74 @@
     fillPics(app, refs);
   }
 
+  /* ================= search over everything this user may open: by text and by photo ================= */
+  // every part once, with its picture and all the places where it is used: Map(part no. -> { partNo, desc, image, at: [{ unit, asm, pos, ... }] })
+  function loadCatalog() {
+    const load = async () => {
+      const { cards } = await loadFront(), map = new Map();
+      const roots = cards.flatMap(c => c.roots.map(r => ({ c, r }))).filter(({ r }) => B.isOpen(r.unit));
+      const units = await Promise.all(roots.map(async ({ c, r }) => { const u = await B.unit(r.unit); return { c, r, u, pics: u.thumbs ? await B.json(u.thumbs).catch(() => ({})) : {} }; }));
+      const put = (partNo, desc, pics, at) => {
+        let x = map.get(partNo); if (!x) map.set(partNo, x = { partNo, desc, image: '', at: [] });
+        x.desc ||= desc; x.image ||= pics[partNo] || '';
+        if (!x.at.some(y => y.unit === at.unit && y.asm === at.asm)) x.at.push(at);
+      };
+      for (const { c, r, u, pics } of units) {
+        const productName = c.roots.length > 1 ? `${c.name} ${r.label || r.title}` : c.name;
+        const at = (a, pos) => ({ unit: u.id, asm: a.id, pos, productName, number: a.number, title: a.title });
+        for (const a of u.assemblies) for (const i of a.items) put(i.partNo, i.desc, pics, at(a, i.pos));
+        const used = new Set(u.assemblies.flatMap(a => a.items.map(i => i.partNo)));
+        for (const a of u.assemblies) if (!used.has(a.number)) put(a.number, a.title, pics, at(a, null));   // top levels: not a line of any list
+      }
+      return map;
+    };
+    return S.catalog ||= load().catch(e => { S.catalog = null; throw e; });
+  }
+  // the product that is open now comes first
+  const placesOf = x => [...x.at].sort((a, b) => (b.unit === S.product?.id) - (a.unit === S.product?.id));
+  const placeText = t => `${t.productName} › ${t.title}${t.pos != null ? ' · pos ' + t.pos : ''}`;
+  function goTo(t) {
+    S.pendingSel = t.pos; S.pendingPick = true; S.tab = 'draw';
+    const h = `#/p/${encodeURIComponent(t.unit)}/${encodeURIComponent(t.asm)}`;
+    if (location.hash === h) render(); else location.hash = h;
+  }
+  const canAdd = x => x.at.some(t => t.pos != null);
+  function addFound(x) {
+    const t = placesOf(x).find(y => y.pos != null); if (!t) return;
+    addToBasket({ partNo: x.partNo, desc: x.desc, product: t.unit, productName: t.productName, assembly: t.number, assemblyTitle: t.title, pos: t.pos });
+  }
+
+  async function searchView(text) {
+    const here = location.hash, words = text.toLowerCase().split(/\s+/).filter(Boolean), MAX = 100, FEW = 3;
+    $('#gq').value = text;
+    app.innerHTML = '<div class="loading">Searching…</div>';
+    const all = words.length ? [...(await loadCatalog()).values()] : []; if (location.hash !== here) return;
+    const t = words.join(' '), rank = x => { const n = x.partNo.toLowerCase(); return n === t ? 0 : n.startsWith(t) ? 1 : 2; };
+    const hits = all.filter(x => { const s = `${x.partNo} ${x.desc}`.toLowerCase(); return words.every(w => s.includes(w)); }).sort((a, b) => rank(a) - rank(b));
+    app.innerHTML = `<div class="page"><div class="found"><h1>Search</h1>
+      <p class="muted">${hits.length ? `${hits.length} part${hits.length > 1 ? 's' : ''} for “${esc(text)}”${hits.length > MAX ? `, the first ${MAX} are shown` : ''}` : `No part found for “${esc(text)}” in the products you can open.`}</p>
+      ${!hits.length && can('photo') && window.PhotoSearch ? '<p><button class="btn" id="tryphoto" type="button">Search with a picture instead</button></p>' : ''}
+      ${hits.slice(0, MAX).map((x, k) => { const P = placesOf(x); return `<div class="card fpart"><div class="fpic">${x.image ? `<img src="${esc(x.image)}" alt="">` : '<span class="pnone">⚙</span>'}</div>
+        <div class="ftext"><b>${esc(x.partNo)}</b> ${esc(x.desc)}<div class="fat">${P.map((y, n) => `<a data-go="${k}.${n}" ${n >= FEW ? 'hidden' : ''}>${esc(placeText(y))}</a>`).join('')}${P.length > FEW ? `<button type="button" class="fmore">+ ${P.length - FEW} more</button>` : ''}</div></div>
+        ${canAdd(x) ? `<button class="add${inBasket(x.partNo) ? ' in' : ''}" data-fadd="${k}" data-pn="${esc(x.partNo)}" title="Add to basket">${inBasket(x.partNo) ? '✓ In basket' : '+ Basket'}</button>` : ''}</div>`; }).join('')}</div></div>`;
+    const lists = hits.slice(0, MAX).map(placesOf);
+    $$('[data-go]', app).forEach(a => { const [k, n] = a.dataset.go.split('.'), y = lists[k][n]; a.href = `#/p/${encodeURIComponent(y.unit)}/${encodeURIComponent(y.asm)}`; a.onclick = e => { if (e.ctrlKey || e.metaKey || e.shiftKey) return; e.preventDefault(); goTo(y); }; });
+    $$('.fmore', app).forEach(b => b.onclick = () => { $$('a[hidden]', b.parentElement).forEach(a => a.hidden = false); b.remove(); });
+    $$('[data-fadd]', app).forEach(b => b.onclick = () => { addFound(hits[b.dataset.fadd]); b.classList.add('in'); b.textContent = '✓ In basket'; });
+    const tp = $('#tryphoto', app); if (tp) tp.onclick = photoSearch;
+  }
+
+  // the photo stays in the browser; it is compared with the part pictures of the open products only (photo-search.js)
+  function photoSearch() {
+    let map = null;
+    PhotoSearch.open({
+      parts: async () => { map = await loadCatalog(); return map.pictured ||= [...map.values()].filter(x => x.image); },
+      where: pn => placesOf(map.get(pn)).map(placeText),
+      open: (pn, k) => goTo(placesOf(map.get(pn))[k]),
+      basket: can('basket') ? { has: inBasket, add: pn => addFound(map.get(pn)) } : null,
+    });
+  }
+
   /* ================= product: tree + drawing + parts list ================= */
   async function loadProduct(id) {
     if (S.product?.id === id) return S.product;
@@ -215,7 +288,10 @@
     const p = await loadProduct(id);
     const n = asmNo && p.byNo.has(asmNo) ? asmNo : p.main;
     if (S.asm !== n) { S.asm = n; S.sheet = 0; S.sel = S.pendingSel ?? null; }
-    S.pendingSel = null;
+    // coming from a search: select the part, on the sheet that has its balloon
+    const found = S.pendingSel, pick = S.pendingPick;
+    if (found != null) { S.sel = found; S.sheet = Math.max(0, p.byNo.get(n).sheets.findIndex(s => (s.hotspots || []).some(h => h.pos === found))); }
+    S.pendingSel = null; S.pendingPick = false;
     pathTo(p, n).forEach(x => S.open.add(x));
     const a = p.byNo.get(n);
     const prodName = p.name;
@@ -286,6 +362,7 @@
       });
     }
     if (S.sel != null) select(S.sel, true);
+    if (pick && found != null && mobile()) sheet ? pickCard(p, a, prodName, found) : setTab('parts');
   }
 
   function setTab(t) {

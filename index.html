@@ -5,26 +5,28 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>Spare Parts Viewer</title>
-<link rel="stylesheet" href="style.css?v=e74f9c5b">
-<script src="config.js?v=e74f9c5b"></script>
+<link rel="stylesheet" href="style.css?v=027083f6">
+<script src="config.js?v=027083f6"></script>
 </head>
 <body>
 <header class="top">
   <a class="brand" href="#/"><span class="dot"></span><span id="brandName">Spare Parts Viewer</span></a>
+  <form id="gsearch" role="search" hidden><input id="gq" type="search" placeholder="Search part no. or description…" aria-label="Search part number or description" autocomplete="off" enterkeyhint="search"><button type="button" id="scanbtn" title="Find a part from a photo" aria-label="Find a part from a photo"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-2.5h6L17 8h3v11H4z"/><circle cx="12" cy="13.2" r="3.6"/></svg></button></form>
   <span class="spacer"></span>
   <nav id="topNav" hidden>
     <a href="#/admin" id="adminLink" class="tlink" hidden>Users</a>
-    <button id="basketBtn" class="basket-btn" type="button" title="Basket">🛒 Basket <b id="basketCount">0</b></button>
+    <button id="basketBtn" class="basket-btn" type="button" title="Basket">🛒 <span class="bw">Basket</span> <b id="basketCount">0</b></button>
     <span id="userBox" class="user"></span>
     <button id="signOutBtn" class="tlink" type="button">Sign out</button>
   </nav>
 </header>
-<div id="ver">v0.3.0</div>
+<div id="ver">v0.4.0</div>
 <main id="app"><div class="loading">Loading…</div></main>
 <aside id="basket" class="drawer" hidden></aside>
 <div id="toast" class="toast" hidden></div>
-<script src="forside-design.js?v=e74f9c5b"></script>
-<script src="backend.js?v=e74f9c5b"></script>
-<script src="app.js?v=e74f9c5b"></script>
+<script src="forside-design.js?v=027083f6"></script>
+<script src="backend.js?v=027083f6"></script>
+<script src="photo-search.js?v=027083f6"></script>
+<script src="app.js?v=027083f6"></script>
 </body>
 </html>
